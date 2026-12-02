@@ -4,9 +4,7 @@
 
 Inspired by traditional Mediterranean feluccas, dhows, and *Following Seas*, **Breathing Lateens** turns Sailwind's lateen rigs from stiff single-axis triangles into living, breathing, deeply trimmable sails — without breaking vanilla controls or modded ships.
 
-<!-- Add your hero screenshot here:
-![Breathing Lateens in action](docs/hero.jpg)
--->
+<img width="1190" height="902" alt="image" src="https://github.com/user-attachments/assets/c3f938a7-664c-4ec4-86cb-e7c49a792816" />
 
 ---
 
@@ -40,10 +38,7 @@ Customize the proportions of your lateen sails right inside the Shipyard (compat
 - **Upward bow-lift downwind:** Lowering a lateen yard on a broad reach or run creates gentle, bounded upward lift that lightens the bow and reduces nose-diving in following waves.
 - **Readable living canvas:** The cloth visually tells you how well your sail is trimmed — smooth taut airfoil when dialed in, crisp transverse waves & swaying sheet when luffing, heavy leeward buffet when over-sheeted/stalled, and natural gravity drapes with gentle breathing ripples in calm air.
 
-<!-- Add your screenshots here:
-![Living cloth in calm air](docs/calm_drape.jpg)
-![Downwind lowered yard](docs/downwind.jpg)
--->
+<img width="1758" height="1362" alt="Screenshot_59" src="https://github.com/user-attachments/assets/48d36313-3703-4be8-ac23-988220c623ca" />
 
 ---
 
