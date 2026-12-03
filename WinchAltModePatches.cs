@@ -105,6 +105,7 @@ namespace BetterLateens
                     Trim = trim,
                     Kind = kind
                 };
+                ModCompatibilityPatches.OnAltSessionStart(__instance, trim, kind);
             }
             else
             {

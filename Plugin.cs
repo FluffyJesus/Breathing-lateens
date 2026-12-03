@@ -18,7 +18,7 @@ namespace BetterLateens
     {
         public const string PluginGuid = "com.breathinglateens.sailwind";
         public const string PluginName = "Breathing Lateens";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.0.1";
 
         internal static ManualLogSource Log;
         internal static Plugin Instance;
@@ -90,8 +90,9 @@ namespace BetterLateens
 
         private void Start()
         {
-            // Initialize Shipyard integration in Start() so optional plugins like ShipyardExpansion are already loaded!
+            // Initialize Shipyard & optional mod integrations in Start() so optional plugins are already loaded!
             ShipyardScalingPatches.Init(_harmony);
+            ModCompatibilityPatches.Init(_harmony);
         }
 
         private void OnDestroy()
