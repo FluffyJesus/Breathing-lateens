@@ -89,7 +89,9 @@ You don't need to be an aerodynamicist to sail faster with **Breathing Lateens**
 4. Launch the game! Press **`F8`** in-game at any time to tweak settings or view live telemetry.
 
 **Compatibility:**
-- Works with all vanilla lateen ships (Dhow, Sanbuq, Boum / Large Dhow) and modded ships (including custom lateen masts & **ShipyardExpansion**).
+- Works with all vanilla lateen ships (Dhow, Sanbuq, Baghlah) and modded ships (including custom lateen masts & **ShipyardExpansion**).
+- [Sail Rebalance](https://github.com/DogEggz01/Sail-Rebalance): Automatically disables Sail Rebalance's duplicate lateen brace-winch dipping & bad-tack penalty while keeping its Junk & Gaff rebalance 100% active.
+- [Sailwind Hand Over Hand](https://github.com/DiamondMiner99/sailwind-handoverhand): Seamlessly yields Alt + LMB on lateen winches to Breathing Lateens and spawns a real on-demand Hand Over Hand rope coil (yard pitch / sheet ease) beside the winch the first time you use Alt + LMB on it (zero deck clutter until used; coils reset cleanly on Shipyard entry or save reload).
 - Safe to add to or remove from existing saves (trim & clew shape states are stored in a lightweight sidecar file next to your save).
 
 ---
