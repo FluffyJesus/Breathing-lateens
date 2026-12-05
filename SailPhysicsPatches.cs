@@ -122,7 +122,9 @@ namespace BetterLateens
             float totalWind = SailTotalWindForce(__instance);
             // Keep base upwindEfficiency capped < 0.88 so cl/cd (which already include camber, pitch, AR & tack)
             // never double-count AND L/D angular rotation of HorizontalForceDir always passes cleanly into fwdShare!
-            float effUpwind = Mathf.Clamp(__state, 0.05f, 0.88f);
+            float effUpwind = Mathf.Clamp(__state, 0.05f, 0.88f)
+                            * (1f - trim.LuffIntensity * 0.85f)
+                            * (1f - trim.StallIntensity * 0.55f);
 
             float rawForce = totalWind * trim.AeroForceMag
                            * Mathf.Max(Debugger.instance.debugYardMult, __instance.currentUnroll);
@@ -154,7 +156,9 @@ namespace BetterLateens
             float rightAngle = Vector3.Angle(forceDir, shipRight);
             float rightSign = rightAngle > 90f ? -1f : 1f;
 
-            float fwdShare = Mathf.Lerp((90f - fwdAngle) / 90f, 1f, effUpwind);
+            float fwdShare = fwdSign > 0f
+                ? Mathf.Lerp((90f - fwdAngle) / 90f, 1f, effUpwind)
+                : (90f - fwdAngle) / 90f;
             float sideShare = fwdAngle / 90f;
 
             SailUnamplifiedForward(__instance) = fwdSign * finalApplied * fwdShare;
@@ -252,6 +256,10 @@ namespace BetterLateens
             }
 
             cloth.useGravity = true;
+            // NOTE: do NOT force enableContinuousCollision here. With CCD on, a particle that once ended up behind the thin
+            // mast capsule can never cross back, so a transient clip freezes into a permanent "step" fold. Keep the prefab value;
+            // stuck cloth is handled by LateenTrimState's penetration detector + on-demand mast shield instead.
+            cloth.friction = 0f;
 
             // Smooth pressure & camber billow modulation + real aerodynamic lift normal acceleration
             // (Vanilla WindCloth only applies raw apparentWind * 0.25, which at low alpha=20..30° has tiny perpendicular
@@ -264,22 +272,35 @@ namespace BetterLateens
             }
 
             float unloadFactor = Mathf.Clamp01(1f - trim.UnloadDebug * 0.85f);
-            float badTackPinch = Mathf.Lerp(0.78f, 1.0f, trim.TackQuality);
+            // Reduce extra normal push on Bad Tack so NvCloth doesn't force particles through the mast capsule
+            float badTackPinch = Mathf.Lerp(0.35f, 1.0f, trim.TackQuality);
             float stall = trim.StallIntensity;
+            float pressureFill = Mathf.Clamp01(trim.AerodynamicPressure * (1f - luff * 0.85f) * unloadFactor);
             if (trim.HasValidAerodynamics && sail.currentUnroll >= 0.1f && trim.AerodynamicPressure > 0.05f)
             {
                 float aeroLift = trim.AerodynamicPressure * (1f - luff * 0.90f) * unloadFactor * badTackPinch * sail.currentUnroll;
                 // Do NOT double-multiply by billowMult (aeroLift already includes luff & unloadFactor!)
-                float liftAccel = Mathf.Min(aeroLift * 3.4f * Mathf.Lerp(0.85f, 1.15f, trim.CamberAmount), 10f);
+                float liftAccel = Mathf.Min(aeroLift * 5.2f * Mathf.Lerp(0.85f, 1.15f, trim.CamberAmount), 13f);
                 cloth.externalAcceleration += trim.RealSwungNormal * liftAccel;
+                // Counteract NvCloth concave hammock sag along a tensioned working leech (drops to 0 when luffing/unloaded)
+                cloth.externalAcceleration += Vector3.up * (pressureFill * 4.2f * sail.currentUnroll);
             }
 
-            // Keep stretchingStiffness = 1.0 (vanilla) so free INF particles NEVER scallop into sawtooth teeth between the 13 yard pins!
-            // Modulating bendingStiffness with a gentle filled floor (0.05..0.38) prevents luff-edge folding while still draping softly when unloaded.
-            float pressureFill = Mathf.Clamp01(trim.AerodynamicPressure * (1f - luff * 0.85f) * unloadFactor);
-            float bendFloor = Mathf.Lerp(0.0f, 0.05f, unloadFactor * (1f - luff));
+            // Keep stretchingStiffness = 1.0 (vanilla) and a non-zero bending floor (0.12..0.16) so cloth doesn't crease sharply around the mast
+            float bendFloor = Mathf.Lerp(0.12f, 0.16f, unloadFactor * (1f - luff));
             cloth.stretchingStiffness = 1.0f;
             cloth.bendingStiffness = Mathf.Lerp(bendFloor, 0.38f, pressureFill * (1f - stall * 0.30f));
+
+            // While untangling, damp cloth motion briefly and suppress random flutter so the sail glides cleanly off the mast
+            if (trim.IsUntangling)
+            {
+                cloth.randomAcceleration = Vector3.zero;
+                if (trim.UntangleDampingActive)
+                {
+                    cloth.damping = Mathf.Max(cloth.damping, 0.55f);
+                }
+                return;
+            }
 
             // Intuitive Unity Cloth visual feedback:
             //   - Luffing: crisp transverse leading-edge flutter (too close to wind / over-eased)

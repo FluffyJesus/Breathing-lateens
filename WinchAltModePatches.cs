@@ -26,6 +26,13 @@ namespace BetterLateens
         private static readonly Dictionary<GPButtonRopeWinch, ActiveAltSession> ActiveSessions =
             new Dictionary<GPButtonRopeWinch, ActiveAltSession>();
 
+        private static GoPointerButton _currentHoveredButton;
+
+        internal static bool IsPointingAtUIButton()
+        {
+            return _currentHoveredButton != null && _currentHoveredButton.gameObject.activeInHierarchy;
+        }
+
         private static readonly AccessTools.FieldRef<GoPointerButton, GoPointer> StickyClickedByRef =
             AccessTools.FieldRefAccess<GoPointerButton, GoPointer>("stickyClickedBy");
 
@@ -352,6 +359,7 @@ namespace BetterLateens
         [HarmonyPostfix]
         private static void LookUI_ShowLookText_Postfix(LookUI __instance, GoPointerButton button)
         {
+            _currentHoveredButton = button;
             if (!(button is GPButtonRopeWinch winch)) return;
 
             TextMesh controlsText = LookUIControlsText(__instance);
@@ -448,6 +456,7 @@ namespace BetterLateens
         [HarmonyPostfix]
         private static void LookUI_ClearText_Postfix(LookUI __instance)
         {
+            _currentHoveredButton = null;
             if (__instance == null || GameState.currentShipyard != null || Camera.main == null) return;
 
             LateenTackVang hovered = LateenTackVang.HoveredVang;
@@ -469,9 +478,10 @@ namespace BetterLateens
                 if (extraText != null) extraText.text = "yard tack";
                 if (controlsText != null)
                 {
-                    controlsText.text = hovered.State == LateenTackVang.VangState.Idle
+                    string rmbHint = hovered.State == LateenTackVang.VangState.Idle
                         ? "[Alt+RMB] grab tack line"
                         : "[Alt+RMB] cast off tack line";
+                    controlsText.text = rmbHint;
                 }
             }
             else if (shouldShowShroud)
@@ -489,10 +499,10 @@ namespace BetterLateens
             }
         }
 
-        private static float NormalizeAngle(float z)
+		private static float NormalizeAngle(float z)
         {
             while (z >= 180f) z -= 360f;
-            while (z <= -360f) z = 360f;
+            while (z < -180f) z += 360f;
             return z;
         }
     }

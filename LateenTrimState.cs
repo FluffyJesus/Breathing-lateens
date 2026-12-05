@@ -59,6 +59,9 @@ namespace BetterLateens
         public float CurrentSwingDeg { get; private set; }
         public float SheetStopDeg { get; private set; }
         public float CurrentDroopFactor => _currentDroopFactor;
+		private float _areaOpenRatio = 1f;
+        private float _sailOpenness = 1f;
+        public float SailOpenness => _sailOpenness;
         public float UnloadDebug { get; private set; }
         public float YardHorizDebug { get; private set; }
         public float PlaneAlignDebug { get; private set; }
@@ -87,8 +90,40 @@ namespace BetterLateens
         private float _dipAnimTargetT;
         private float _dipAnimProgress;
         private float _dipTargetParallelDeltaDeg;
-        private CapsuleCollider[] _savedMastColliders;
+        
+        // Auto & manual cloth untangle state
+        private float _untangleTimer;
+        private float _untangleDampTimer;
+        private float _tangleCheckCooldown = 1.0f;
+        private int _tangleDetectStreak;
+        public bool IsUntangling => _untangleTimer > 0f || _shieldTimer > 0f;
+        public bool UntangleDampingActive => _untangleDampTimer > 0f;
+		private CapsuleCollider[] _savedMastColliders;
         private bool _mastCollidersDisabled;
+
+        // Mast penetration ("step" fold) detector: mesh edges that pass THROUGH the mast capsule core
+        private Mesh _edgeMesh;
+        private int[] _edgeA;
+        private int[] _edgeB;
+        private int _edgeCount;
+        private Vector3[] _scratchWorld;
+        private float[] _scratchSide;
+        private bool[] _scratchNear;
+        private int _penetrationStreak;
+        private int _shieldFailStreak;
+
+        // On-demand one-sided anti-clip shield (fat sphere-pair capsule just behind the mast, active ~0.6 s)
+        private GameObject _shieldA;
+        private GameObject _shieldB;
+        private SphereCollider _shieldColA;
+        private SphereCollider _shieldColB;
+        private bool _shieldActive;
+        private float _shieldTimer;
+        private Cloth _shieldCloth;
+        private ClothSphereColliderPair[] _savedSphereColliders;
+        private int _shieldCapIdx = -1;
+        private float _shieldLo;
+        private float _shieldHi;
 
         // Rigid Armature swing around the exact 3D wooden yard axis + static 3rd luff bone welded to curved yard
         private Transform _armature;
@@ -244,6 +279,7 @@ namespace BetterLateens
 
         private void OnDestroy()
         {
+            DestroyShieldObjects();
             _clewShaper?.Dispose();
             _yardCollarSplitter?.Dispose();
             _shroudShifter?.Dispose();
@@ -540,6 +576,9 @@ namespace BetterLateens
         {
             if (sail == null || sail.cloth == null) return;
 
+            // Never carry the temporary mast shield over into the rebuilt Cloth
+            StopMastShield();
+
             Cloth oldCloth = sail.cloth;
             GameObject clothGo = oldCloth.gameObject;
 
@@ -705,6 +744,11 @@ namespace BetterLateens
             dipSide = side < 0 ? -1 : 1;
             _currentDipT = dipSide >= 0 ? 0f : 1f;
             IsDipping = false;
+            _untangleTimer = 0f;
+            _untangleDampTimer = 0f;
+            _tangleDetectStreak = 0;
+            _penetrationStreak = 0;
+            StopMastShield();
             RestoreMastCollidersIfNeeded();
             _shroudShifter?.SyncImmediate(dipSide);
         }
@@ -863,11 +907,544 @@ namespace BetterLateens
         private void RestoreMastCollidersIfNeeded()
         {
             if (!_mastCollidersDisabled) return;
+            bool dipNeedsDisabled = IsDipping && _dipAnimProgress >= 0.25f && _dipAnimProgress <= 0.75f;
+            if (dipNeedsDisabled || _untangleTimer > 0f) return;
+
             if (sail != null && sail.cloth != null && _savedMastColliders != null)
             {
                 sail.cloth.capsuleColliders = _savedMastColliders;
             }
             _mastCollidersDisabled = false;
+        }
+
+        private void StartUntangle(float durationSeconds = 2.0f)
+        {
+            if (sail == null || sail.cloth == null) return;
+
+            // Auto wrap remedy (Good Tack only): briefly drop the mast collider so a wrapped sail slides off
+            _untangleTimer = Mathf.Max(_untangleTimer, durationSeconds);
+            _untangleDampTimer = 0.65f;
+            _tangleDetectStreak = 0;
+            DisableMastCollidersIfNeeded();
+        }
+
+        private void UpdateAutoUntangle()
+        {
+            if (sail == null || !sail.IsInstalled() || GameState.currentShipyard != null)
+            {
+                if (_untangleTimer > 0f)
+                {
+                    _untangleTimer = 0f;
+                    _untangleDampTimer = 0f;
+                    RestoreMastCollidersIfNeeded();
+                }
+                if (_shieldActive || _shieldTimer > 0f) StopMastShield();
+                return;
+            }
+
+            if (_untangleDampTimer > 0f)
+            {
+                _untangleDampTimer = Mathf.Max(0f, _untangleDampTimer - Time.deltaTime);
+            }
+
+            // 1) On-demand anti-clip shield running: keep it glued behind the (moving) mast, then remove it
+            if (_shieldTimer > 0f)
+            {
+                _shieldTimer -= Time.deltaTime;
+                bool keep = _shieldTimer > 0f && _shieldActive && !IsDipping && !_mastCollidersDisabled
+                            && sail.cloth != null && sail.cloth == _shieldCloth && UpdateMastShieldPose();
+                if (!keep)
+                {
+                    StopMastShield();
+                    _penetrationStreak = 0;
+                    // Re-check soon; if the shield keeps failing, back off so it never flickers on and off forever
+                    _tangleCheckCooldown = _shieldFailStreak >= 3 ? 6.0f : 0.5f;
+                    if (_shieldFailStreak >= 3) _shieldFailStreak = 0;
+                }
+                return;
+            }
+
+            // 2) Legacy wrap remedy running (mast collider temporarily removed)
+            if (_untangleTimer > 0f)
+            {
+                _untangleTimer -= Time.deltaTime;
+                DisableMastCollidersIfNeeded();
+                if (_untangleTimer <= 0f)
+                {
+                    _untangleTimer = 0f;
+                    RestoreMastCollidersIfNeeded();
+                    _tangleCheckCooldown = 1.5f;
+                }
+                return;
+            }
+
+            if (IsDipping || _mastCollidersDisabled || sail.currentUnroll < 0.20f || sail.cloth == null || !sail.cloth.enabled)
+            {
+                _tangleDetectStreak = 0;
+                _penetrationStreak = 0;
+                return;
+            }
+
+            _tangleCheckCooldown -= Time.deltaTime;
+            if (_tangleCheckCooldown > 0f) return;
+            _tangleCheckCooldown = 0.30f;
+
+            // Skip distant sails to keep CPU/GC overhead near zero
+            Camera cam = Camera.main;
+            if (cam != null && (cam.transform.position - sail.transform.position).sqrMagnitude > 35f * 35f)
+            {
+                _tangleDetectStreak = 0;
+                _penetrationStreak = 0;
+                return;
+            }
+
+            int penetratingEdges = DetectMastPenetration(out int stuckCap, out float stuckLo, out float stuckHi, out bool wrapped);
+
+            // 3) "Step" fold: a row of cloth edges passing THROUGH the mast core, stable for ~0.9 s.
+            //    Luffing / natural wraps go AROUND the capsule and never satisfy this, so they are left alone.
+            if (penetratingEdges >= 2)
+            {
+                _tangleDetectStreak = 0;
+                _penetrationStreak++;
+                if (_penetrationStreak >= 3)
+                {
+                    _penetrationStreak = 0;
+                    _shieldFailStreak++;
+                    BeginMastShield(stuckCap, stuckLo, stuckHi, 0.6f);
+                    if (Plugin.DebugLogHierarchy.Value)
+                    {
+                        Plugin.Log.LogInfo($"[MastShield] '{sail.sailName}': {penetratingEdges} edges through mast, axis range {stuckLo:F2}..{stuckHi:F2} m, attempt {_shieldFailStreak}");
+                    }
+                }
+                return;
+            }
+            _penetrationStreak = 0;
+            _shieldFailStreak = 0;
+
+            // 4) Legacy full wrap (>= 247.5° around the mast) on Good Tack only
+            if (wrapped && TackQuality >= 0.65f)
+            {
+                _tangleDetectStreak++;
+                if (_tangleDetectStreak >= 2)
+                {
+                    StartUntangle(2.0f);
+                }
+            }
+            else
+            {
+                _tangleDetectStreak = 0;
+            }
+        }
+
+        /// <summary>
+        /// Counts cloth mesh edges whose endpoints sit on opposite sides of the mast (one clearly on the yard side,
+        /// one clearly behind it) AND whose segment passes through the inner core of the mast capsule.
+        /// That is exactly the stable "step" fold: every particle is outside the collider, but the cloth goes through it.
+        /// Also reports the legacy wrap condition (cloth covering >= 247.5° around the mast axis).
+        /// </summary>
+        private int DetectMastPenetration(out int bestCap, out float bestLo, out float bestHi, out bool wrapped)
+        {
+            bestCap = -1;
+            bestLo = 0f;
+            bestHi = 0f;
+            wrapped = false;
+
+            Cloth cloth = sail != null ? sail.cloth : null;
+            if (cloth == null) return 0;
+            CapsuleCollider[] caps = cloth.capsuleColliders;
+            if (caps == null || caps.Length == 0) return 0;
+
+            Vector3[] verts = cloth.vertices;
+            int n = verts != null ? verts.Length : 0;
+            if (n < 12) return 0;
+
+            SkinnedMeshRenderer smr = cloth.GetComponent<SkinnedMeshRenderer>();
+            bool hasEdges = EnsureClothEdges(smr, n);
+            EnsureDetectorScratch(n);
+
+            Transform clothSpaceTf = (smr != null && smr.rootBone != null) ? smr.rootBone : cloth.transform;
+            Matrix4x4 toWorld = clothSpaceTf.localToWorldMatrix;
+            for (int i = 0; i < n; i++)
+            {
+                _scratchWorld[i] = toWorld.MultiplyPoint3x4(verts[i]);
+            }
+
+            int bestHits = 0;
+            const float wrapRadiusSq = 1.35f * 1.35f;
+
+            for (int c = 0; c < caps.Length; c++)
+            {
+                if (!TryGetMastCapsuleFrame(caps[c], out Vector3 p0, out Vector3 u, out float len, out float r, out Vector3 side)) continue;
+                Vector3 side2 = Vector3.Cross(u, side);
+
+                float nearR = r + 0.75f;
+                float nearSq = nearR * nearR;
+                int sectorMask = 0;
+                int wrapCount = 0;
+
+                for (int i = 0; i < n; i++)
+                {
+                    Vector3 d = _scratchWorld[i] - p0;
+                    float along = Mathf.Clamp(Vector3.Dot(d, u), 0f, len);
+                    Vector3 radial = d - u * along;
+                    float rSq = radial.sqrMagnitude;
+                    float s = Vector3.Dot(radial, side);
+                    _scratchNear[i] = rSq < nearSq;
+                    _scratchSide[i] = s;
+
+                    if (rSq > 0.01f && rSq < wrapRadiusSq)
+                    {
+                        // 16-sector angular bitmask (22.5° each) around the mast axis
+                        float angle = Mathf.Atan2(Vector3.Dot(radial, side2), s);
+                        int sector = Mathf.FloorToInt(((angle + Mathf.PI) / (2f * Mathf.PI)) * 16f) & 15;
+                        sectorMask |= (1 << sector);
+                        wrapCount++;
+                    }
+                }
+
+                if (wrapCount >= 8 && sectorMask != 0 && LargestEmptySectorRun(sectorMask) <= 5)
+                {
+                    wrapped = true;
+                }
+
+                if (!hasEdges) continue;
+
+                float yardMin = r * 0.30f;   // clearly on the yard side
+                float wrongMax = -r * 0.60f; // clearly behind the mast
+                float coreSq = (r * 0.60f) * (r * 0.60f);
+                int hits = 0;
+                float lo = float.MaxValue;
+                float hi = float.MinValue;
+
+                for (int e = 0; e < _edgeCount; e++)
+                {
+                    int a = _edgeA[e];
+                    int b = _edgeB[e];
+                    if (!_scratchNear[a] || !_scratchNear[b]) continue;
+                    float sa = _scratchSide[a];
+                    float sb = _scratchSide[b];
+                    bool straddles = (sa > yardMin && sb < wrongMax) || (sb > yardMin && sa < wrongMax);
+                    if (!straddles) continue;
+
+                    float d2 = SegmentSegmentDistSq(_scratchWorld[a], _scratchWorld[b], p0, p0 + u * len, out float tAxis);
+                    if (d2 >= coreSq) continue;
+
+                    hits++;
+                    float along = tAxis * len;
+                    if (along < lo) lo = along;
+                    if (along > hi) hi = along;
+                }
+
+                if (hits > bestHits)
+                {
+                    bestHits = hits;
+                    bestCap = c;
+                    bestLo = lo;
+                    bestHi = hi;
+                }
+            }
+
+            return bestHits;
+        }
+
+        private static int LargestEmptySectorRun(int sectorMask)
+        {
+            int maxEmptyGap = 0;
+            int curRun = 0;
+            for (int bit = 0; bit < 32; bit++)
+            {
+                if ((sectorMask & (1 << (bit & 15))) == 0)
+                {
+                    curRun++;
+                    if (curRun > maxEmptyGap) maxEmptyGap = curRun;
+                }
+                else
+                {
+                    curRun = 0;
+                }
+            }
+            return maxEmptyGap > 16 ? 16 : maxEmptyGap;
+        }
+
+        /// <summary>Builds (once per mesh) the unique edge list of the cloth mesh from its triangles.</summary>
+        private bool EnsureClothEdges(SkinnedMeshRenderer smr, int vertexCount)
+        {
+            Mesh mesh = smr != null ? smr.sharedMesh : null;
+            if (mesh == null) return false;
+            if (ReferenceEquals(mesh, _edgeMesh)) return _edgeCount > 0 && mesh.vertexCount == vertexCount;
+
+            _edgeMesh = mesh;
+            _edgeCount = 0;
+            if (mesh.vertexCount != vertexCount)
+            {
+                if (Plugin.DebugLogHierarchy.Value)
+                {
+                    Plugin.Log.LogWarning($"[MastShield] '{sail.sailName}': cloth vertices ({vertexCount}) != mesh vertices ({mesh.vertexCount}); edge detector disabled");
+                }
+                return false;
+            }
+
+            int[] tris;
+            try
+            {
+                tris = mesh.triangles;
+            }
+            catch
+            {
+                return false;
+            }
+            if (tris == null || tris.Length < 3) return false;
+
+            var seen = new HashSet<long>();
+            var listA = new List<int>(tris.Length);
+            var listB = new List<int>(tris.Length);
+            for (int t = 0; t + 2 < tris.Length; t += 3)
+            {
+                AddEdge(tris[t], tris[t + 1], seen, listA, listB);
+                AddEdge(tris[t + 1], tris[t + 2], seen, listA, listB);
+                AddEdge(tris[t + 2], tris[t], seen, listA, listB);
+            }
+            _edgeA = listA.ToArray();
+            _edgeB = listB.ToArray();
+            _edgeCount = _edgeA.Length;
+            return _edgeCount > 0;
+        }
+
+        private static void AddEdge(int i0, int i1, HashSet<long> seen, List<int> listA, List<int> listB)
+        {
+            if (i0 == i1) return;
+            int lo = i0 < i1 ? i0 : i1;
+            int hi = i0 < i1 ? i1 : i0;
+            long key = ((long)lo << 32) | (uint)hi;
+            if (!seen.Add(key)) return;
+            listA.Add(lo);
+            listB.Add(hi);
+        }
+
+        private void EnsureDetectorScratch(int n)
+        {
+            if (_scratchWorld == null || _scratchWorld.Length < n)
+            {
+                _scratchWorld = new Vector3[n];
+                _scratchSide = new float[n];
+                _scratchNear = new bool[n];
+            }
+        }
+
+        /// <summary>
+        /// World-space segment of a mast CapsuleCollider (scale-aware) plus the unit direction from the mast axis
+        /// towards the yard side (where the cloth belongs).
+        /// </summary>
+        private bool TryGetMastCapsuleFrame(CapsuleCollider cap, out Vector3 p0, out Vector3 u, out float len, out float r, out Vector3 side)
+        {
+            p0 = Vector3.zero;
+            u = Vector3.up;
+            len = 0f;
+            r = 0f;
+            side = Vector3.zero;
+            if (cap == null || sail == null) return false;
+
+            Transform t = cap.transform;
+            Vector3 ls = t.lossyScale;
+            float sx = Mathf.Abs(ls.x), sy = Mathf.Abs(ls.y), sz = Mathf.Abs(ls.z);
+            Vector3 axisLocal;
+            float axisScale, radScale;
+            switch (cap.direction)
+            {
+                case 0: axisLocal = Vector3.right; axisScale = sx; radScale = Mathf.Max(sy, sz); break;
+                case 1: axisLocal = Vector3.up; axisScale = sy; radScale = Mathf.Max(sx, sz); break;
+                default: axisLocal = Vector3.forward; axisScale = sz; radScale = Mathf.Max(sx, sy); break;
+            }
+
+            r = cap.radius * radScale;
+            if (r < 0.01f) return false;
+            float half = Mathf.Max(cap.height * axisScale * 0.5f - r, 0f);
+            len = half * 2f;
+            if (len < 0.25f) return false; // sphere-like collider, not a mast
+
+            u = t.TransformDirection(axisLocal).normalized;
+            p0 = t.TransformPoint(cap.center) - u * half;
+
+            // Same yard-side convention as TackQuality (yardOffsetDir = dipSide * sail local up)
+            float sign = (dipSide >= 0 ? 1f : -1f) * (_unscaledYardLatOffset >= 0f ? 1f : -1f);
+            side = Vector3.ProjectOnPlane(sail.transform.up * sign, u);
+            if (side.sqrMagnitude < 1e-4f) return false;
+            side.Normalize();
+            return true;
+        }
+
+        /// <summary>Squared distance between segments [p1,q1] and [p2,q2]; t = closest-point parameter (0..1) on the 2nd segment.</summary>
+        private static float SegmentSegmentDistSq(Vector3 p1, Vector3 q1, Vector3 p2, Vector3 q2, out float t)
+        {
+            const float eps = 1e-8f;
+            Vector3 d1 = q1 - p1;
+            Vector3 d2 = q2 - p2;
+            Vector3 rr = p1 - p2;
+            float a = Vector3.Dot(d1, d1);
+            float e = Vector3.Dot(d2, d2);
+            float f = Vector3.Dot(d2, rr);
+            float s;
+
+            if (a <= eps && e <= eps)
+            {
+                t = 0f;
+                return rr.sqrMagnitude;
+            }
+            if (a <= eps)
+            {
+                s = 0f;
+                t = Mathf.Clamp01(f / e);
+            }
+            else
+            {
+                float c = Vector3.Dot(d1, rr);
+                if (e <= eps)
+                {
+                    t = 0f;
+                    s = Mathf.Clamp01(-c / a);
+                }
+                else
+                {
+                    float b = Vector3.Dot(d1, d2);
+                    float denom = a * e - b * b;
+                    s = denom > eps ? Mathf.Clamp01((b * f - c * e) / denom) : 0f;
+                    t = (b * s + f) / e;
+                    if (t < 0f)
+                    {
+                        t = 0f;
+                        s = Mathf.Clamp01(-c / a);
+                    }
+                    else if (t > 1f)
+                    {
+                        t = 1f;
+                        s = Mathf.Clamp01((b - c) / a);
+                    }
+                }
+            }
+
+            Vector3 c1 = p1 + d1 * s;
+            Vector3 c2 = p2 + d2 * t;
+            return (c1 - c2).sqrMagnitude;
+        }
+
+        // ---------- On-demand one-sided mast shield ----------
+
+        private void BeginMastShield(int capIdx, float lo, float hi, float duration)
+        {
+            if (sail == null || sail.cloth == null) return;
+            Cloth cloth = sail.cloth;
+            CapsuleCollider[] caps = cloth.capsuleColliders;
+            if (caps == null || capIdx < 0 || capIdx >= caps.Length) return;
+
+            EnsureShieldObjects();
+            _shieldCapIdx = capIdx;
+            _shieldLo = Mathf.Min(lo, hi);
+            _shieldHi = Mathf.Max(lo, hi);
+
+            if (!_shieldActive)
+            {
+                _shieldCloth = cloth;
+                _shieldA.SetActive(true);
+                _shieldB.SetActive(true);
+                if (!UpdateMastShieldPose())
+                {
+                    _shieldA.SetActive(false);
+                    _shieldB.SetActive(false);
+                    _shieldCloth = null;
+                    return;
+                }
+
+                _savedSphereColliders = cloth.sphereColliders;
+                int baseLen = _savedSphereColliders != null ? _savedSphereColliders.Length : 0;
+                var arr = new ClothSphereColliderPair[baseLen + 1];
+                for (int i = 0; i < baseLen; i++) arr[i] = _savedSphereColliders[i];
+                arr[baseLen] = new ClothSphereColliderPair(_shieldColA, _shieldColB);
+                cloth.sphereColliders = arr;
+                _shieldActive = true;
+            }
+            else if (!UpdateMastShieldPose())
+            {
+                StopMastShield();
+                return;
+            }
+
+            _shieldTimer = Mathf.Max(_shieldTimer, duration);
+            _untangleDampTimer = Mathf.Max(_untangleDampTimer, 0.65f);
+        }
+
+        /// <summary>
+        /// Places a fat capsule (radius R) parallel to the mast, on the side AWAY from the yard, with its near surface
+        /// just in front of the mast axis. Particles stuck behind the mast are inside it and get pushed back to the yard
+        /// side, where the regular mast capsule takes over. Only spans the stuck range (+/- 0.6 m) along the mast.
+        /// </summary>
+        private bool UpdateMastShieldPose()
+        {
+            Cloth cloth = _shieldCloth != null ? _shieldCloth : (sail != null ? sail.cloth : null);
+            if (cloth == null || _shieldA == null || _shieldB == null) return false;
+            CapsuleCollider[] caps = cloth.capsuleColliders;
+            if (caps == null || _shieldCapIdx < 0 || _shieldCapIdx >= caps.Length) return false;
+            if (!TryGetMastCapsuleFrame(caps[_shieldCapIdx], out Vector3 p0, out Vector3 u, out float len, out float r, out Vector3 side)) return false;
+
+            const float extendAlongAxis = 0.6f;
+            float shieldR = Mathf.Max(0.9f, r * 6f);
+            float a = Mathf.Clamp(_shieldLo - extendAlongAxis, 0f, len);
+            float b = Mathf.Clamp(_shieldHi + extendAlongAxis, 0f, len);
+            if (b < a) { float tmp = a; a = b; b = tmp; }
+
+            Vector3 offset = -side * (shieldR - r * 0.85f);
+            _shieldA.transform.position = p0 + u * a + offset;
+            _shieldB.transform.position = p0 + u * b + offset;
+            _shieldColA.radius = shieldR;
+            _shieldColB.radius = shieldR;
+            return true;
+        }
+
+        private void StopMastShield()
+        {
+            if (_shieldActive)
+            {
+                Cloth target = _shieldCloth != null ? _shieldCloth : (sail != null ? sail.cloth : null);
+                if (target != null)
+                {
+                    target.sphereColliders = _savedSphereColliders ?? new ClothSphereColliderPair[0];
+                }
+                _shieldActive = false;
+            }
+            _savedSphereColliders = null;
+            _shieldCloth = null;
+            _shieldTimer = 0f;
+            if (_shieldA != null) _shieldA.SetActive(false);
+            if (_shieldB != null) _shieldB.SetActive(false);
+        }
+
+        private void EnsureShieldObjects()
+        {
+            if (_shieldA == null) _shieldA = CreateShieldSphere("BL_MastShieldA", out _shieldColA);
+            if (_shieldB == null) _shieldB = CreateShieldSphere("BL_MastShieldB", out _shieldColB);
+        }
+
+        private static GameObject CreateShieldSphere(string name, out SphereCollider col)
+        {
+            // Scene-root object (not part of the ship rigidbody compound), trigger-only, ignored by raycasts:
+            // it exists purely for NvCloth and is active for well under a second at a time.
+            var go = new GameObject(name);
+            go.layer = 2; // Ignore Raycast
+            col = go.AddComponent<SphereCollider>();
+            col.isTrigger = true;
+            col.radius = 0.9f;
+            go.SetActive(false);
+            return go;
+        }
+
+        private void DestroyShieldObjects()
+        {
+            StopMastShield();
+            if (_shieldA != null) Destroy(_shieldA);
+            if (_shieldB != null) Destroy(_shieldB);
+            _shieldA = null;
+            _shieldB = null;
+            _shieldColA = null;
+            _shieldColB = null;
         }
 
         public void RefreshBasePositionFromScale()
@@ -1050,6 +1627,7 @@ namespace BetterLateens
         {
             if (!_initialized || sail == null) return;
             _shroudShifter?.UpdateManualShrouds();
+            UpdateAutoUntangle();
         }
 
         private void LateUpdate()
@@ -1270,6 +1848,8 @@ namespace BetterLateens
             {
                 CurrentSwingDeg = 0f;
                 _currentDroopFactor = 0f;
+                _areaOpenRatio = 1f;
+                _sailOpenness = 1f;
                 _hasClewVisState = false;
                 if (_clewBone != null && _hasWrittenClew)
                 {
@@ -1593,7 +2173,7 @@ namespace BetterLateens
             LuffIntensity = _smoothedLuff;
 
             // Camber (belly fullness) forms under real aerodynamic pressure when the sheet is eased
-            float easeBellyFactor = SmoothRange(0.02f, 0.30f, sheetEase);
+            float easeBellyFactor = SmoothRange(0.02f, 0.55f, sheetEase);
             CamberAmount = Mathf.Clamp01(curPressure * 1.45f) * easeBellyFactor;
 
             // Real 3D normal of twisted sail projected onto boat deck plane
@@ -1612,6 +2192,13 @@ namespace BetterLateens
             float aspectLog = Mathf.Clamp(Mathf.Log(aspectRatio), -0.7f, 0.7f);
             float pitchSigned = GetPitchNormalizedSigned();
 
+            // Pure 3D geometric openness of the Peak-Tack-Clew triangle (zero hardcoded pitch penalties!):
+            //   - Fully open / cambered sail (including vertical/gunter rigs like San Juan) -> 1.00
+            //   - Accordion-folded / collapsed sail -> projected area & wing lift drop to match actual shape
+            float areaFactor = Mathf.Clamp(_areaOpenRatio / 0.90f, 0.06f, 1.0f);
+            float cantDeflate = 1f - SmoothRange(0.45f, 0.95f, UnloadDebug) * 0.70f * _lastClewCantilever;
+            float airfoilQuality = Mathf.Lerp(0.12f, 1.0f, SmoothRange(0.28f, 0.86f, _sailOpenness)) * cantDeflate;
+
             // Lift coefficient C_L: peaks in attached flow (14-28 deg), boosted by modest reaching camber & high AR, penalized by Bad Tack
             float reachCamberBoost = SmoothRange(0.0f, 0.40f, CamberAmount) * (1f - SmoothRange(0.45f, 0.95f, CamberAmount) * 0.55f);
             float arLiftFactor = 1f + aspectLog * 0.14f * Plugin.AspectRatioPhysicsStrength.Value;
@@ -1620,17 +2207,19 @@ namespace BetterLateens
             float liftStallDrop = 1f - SmoothRange(36f, 82f, curAlphaDeg);
             float cl = Mathf.Sin(Mathf.Clamp01(curAlphaDeg / 26f) * (Mathf.PI * 0.5f))
                      * (0.90f + 0.14f * reachCamberBoost)
-                     * arLiftFactor * pitchLiftFactor * tackLiftFactor * liftStallDrop * curAttach;
+                     * arLiftFactor * pitchLiftFactor * tackLiftFactor * liftStallDrop * Mathf.Pow(curAttach, 2.2f)
+                     * areaFactor * airfoilQuality;
 
             // Drag coefficient C_D: parasitic/luffing + induced drag (using true physical sail AR ≈ 3.2 * relativeAR so L/D ≈ 4.5-6.0 upwind!) + downwind bluff cup
-            float cdParasitic = Mathf.Lerp(0.055f, 0.15f, LuffIntensity) + (1f - TackQuality) * 0.045f;
+            float cdParasitic = (Mathf.Lerp(0.055f, 0.15f, LuffIntensity) + (1f - TackQuality) * 0.045f)
+                              * areaFactor;
             float physicalAR = Mathf.Clamp(3.2f * aspectRatio * Mathf.Lerp(0.82f, 1.18f, yardPitch), 1.5f, 7.5f);
             float cdInduced = (cl * cl) / (Mathf.PI * 0.80f * physicalAR) * (1f + 1.15f * CamberAmount);
 
             float cupAngleFactor = SmoothRange(22f, 84f, curAlphaDeg) * curAttach;
             float bellyCupBoost = 1f + CamberAmount * Plugin.CamberDownwindBellyBonus.Value;
             float pitchCupBoost = 1f + (pitchSigned < 0f ? (-pitchSigned) * Plugin.PitchDownwindDriveBonus.Value : 0f);
-            float cdCup = 0.88f * cupAngleFactor * bellyCupBoost * pitchCupBoost;
+            float cdCup = 0.88f * cupAngleFactor * bellyCupBoost * pitchCupBoost * areaFactor * airfoilQuality;
             float cd = cdParasitic + cdInduced + cdCup;
 
             // Combine Lift + Drag vectors in the deck plane
@@ -1739,11 +2328,15 @@ namespace BetterLateens
             float planeHoriz = Mathf.Abs(Vector3.Dot(RealSwungNormal, Vector3.up));
             float tightHold = Mathf.Clamp01(1f - sheetEase / 0.12f) * (1f - hingeSlackNow);
 
-            float effFullLiftP = fullLiftP * (1f + 0.90f * clewCantilever + 0.25f * planeHoriz * (1f - tightHold));
-            float rawLift = SmoothRange(effFullLiftP * 0.08f, effFullLiftP * 1.85f, curPressure);
+            float effFullLiftP = fullLiftP * (0.75f + 3.20f * clewCantilever + 0.20f * planeHoriz * (1f - tightHold));
+            float quadPressure = curPressure * curPressure;
+            float rawLift = SmoothRange(effFullLiftP * 0.04f, effFullLiftP * 1.00f, quadPressure);
             float rawSupport = rawLift * (1f - _smoothedLuff * 0.90f);
-            float expSupport = Mathf.Lerp(_smoothedAeroSupport, rawSupport, 1f - Mathf.Exp(-dt / 0.70f));
-            _smoothedAeroSupport = Mathf.MoveTowards(_smoothedAeroSupport, expSupport, dt * 0.65f);
+            bool rising = rawSupport > _smoothedAeroSupport;
+            float supportTau = rising ? 0.22f : 0.55f;
+            float supportMaxRate = rising ? 2.20f : 0.90f;
+            float expSupport = Mathf.Lerp(_smoothedAeroSupport, rawSupport, 1f - Mathf.Exp(-dt / supportTau));
+            _smoothedAeroSupport = Mathf.MoveTowards(_smoothedAeroSupport, expSupport, dt * supportMaxRate);
 
             float aeroSupport = _smoothedAeroSupport;
             float unloadFactor = (!IsDipping && unroll > 0.15f) ? Mathf.Clamp01(1f - aeroSupport) : 0f;
@@ -1911,11 +2504,11 @@ namespace BetterLateens
             else
             {
                 float pressureLoad = Mathf.Clamp01(aeroSupport);
-                float stiffness = IsDipping ? 22f : Mathf.Lerp(4.2f, 9.0f, pressureLoad);
-                float dampingRatio = IsDipping ? 0.90f : Mathf.Lerp(0.92f, 1.00f, pressureLoad);
+                float stiffness = IsDipping ? 26f : Mathf.Lerp(9.5f, 22.0f, pressureLoad);
+                float dampingRatio = IsDipping ? 0.90f : Mathf.Lerp(0.90f, 0.98f, pressureLoad);
                 float dampingCoeff = 2f * dampingRatio * Mathf.Sqrt(stiffness);
 
-                float maxClewSpeed = IsDipping ? 12f : Mathf.Max(2.2f, clewRadius * 0.60f);
+                float maxClewSpeed = IsDipping ? 12f : Mathf.Max(4.5f, clewRadius * 1.35f);
                 Vector3 acc3D = stiffness * (cTargetVis - _clewVisPos) - dampingCoeff * _clewVisVel;
                 _clewVisVel = Vector3.ClampMagnitude(_clewVisVel + acc3D * dt, maxClewSpeed);
                 _clewVisPos += _clewVisVel * dt;
@@ -1936,6 +2529,10 @@ namespace BetterLateens
             // while remaining in-plane 3D offset goes to _clewBone + _sheetAttachments (zero Tack/Peak detachment!)
             Vector3 rVec = cWorld - yardPivot;
             Vector3 rPerp = rVec - fixedYardAxis * Vector3.Dot(rVec, fixedYardAxis);
+            float areaOpen = Mathf.Clamp01(rPerp.magnitude / Mathf.Max(clewRadius, 0.25f));
+            float footOpen = Mathf.Clamp01(Vector3.Distance(cWorld, tackPos) / Mathf.Max(baseFootLen, 0.25f));
+            _areaOpenRatio = areaOpen;
+            _sailOpenness = Mathf.Clamp01(Mathf.Min(areaOpen, Mathf.Lerp(areaOpen, footOpen, 0.65f)));
             float visualSwingDeg = CurrentSwingDeg;
             if (rPerp.sqrMagnitude > 1e-4f)
             {
@@ -2019,7 +2616,7 @@ namespace BetterLateens
             float hingeSlack = _angleCtrl != null ? _angleCtrl.GetSlack() * 0.56f : 0f;
             float targetTotalSlack = Mathf.Clamp(Mathf.Max(hingeSlack, targetAltSlack), 0f, 0.56f);
 
-            _smoothedRopeSlack = Mathf.Lerp(_smoothedRopeSlack, targetTotalSlack, Mathf.Clamp01(dt * 4.5f));
+            _smoothedRopeSlack = Mathf.Lerp(_smoothedRopeSlack, targetTotalSlack, Mathf.Clamp01(dt * 9.0f));
             SheetSlackAmount = _smoothedRopeSlack;
 
             if (SheetRopeEffect != null)

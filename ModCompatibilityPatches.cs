@@ -136,6 +136,10 @@ namespace BetterLateens
         private static FieldInfo _tailFrameField;
         private static FieldInfo _tailPathField;
         private static FieldInfo _tailDirtyField;
+        private static FieldInfo _tailsMouseField;
+
+        private static readonly AccessTools.FieldRef<GoPointer, GoPointerButton> PointedAtButtonRef =
+            AccessTools.FieldRefAccess<GoPointer, GoPointerButton>("pointedAtButton");
 
         private static readonly Dictionary<GPButtonRopeWinch, GameObject> AltCoilProxies =
             new Dictionary<GPButtonRopeWinch, GameObject>();
@@ -220,6 +224,22 @@ namespace BetterLateens
                     }
                 }
 
+                // HandOverHand starts coiling (picking up) a winch's rope on RMB inside Tails.Tick -> Tails.Pick(), and while
+                // coiling it hides RMB from the game (GoPointer.AltButtonDown/Held return false). That swallows every
+                // Breathing Lateens Alt+RMB action (yard dip, tack line cast-off/belay, shroud shift), so refuse the pick there.
+                MethodInfo tailsPick = AccessTools.Method(tailsType, "Pick");
+                _tailsMouseField = AccessTools.Field(tailsType, "_mouse");
+                if (tailsPick != null)
+                {
+                    harmony.Patch(
+                        tailsPick,
+                        prefix: new HarmonyMethod(typeof(ModCompatibilityPatches), nameof(HandOverHand_TailsPick_Prefix)));
+                }
+                else
+                {
+                    Plugin.Log.LogWarning("[Compat] Hand Over Hand: Tails.Pick not found; Alt+RMB on lateen winches may start coiling instead.");
+                }
+
                 // Give our custom alt ropes realistic travel lengths (18m for heavy yard pitch tackle, 11m for sheet ease)
                 Type ropeTravelType = AccessTools.TypeByName("SailwindHandOverHand.RopeTravel");
                 if (ropeTravelType != null)
@@ -254,6 +274,44 @@ namespace BetterLateens
                 return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Blocks HandOverHand's RMB rope pick-up / coiling whenever the RMB press belongs to Breathing Lateens:
+        ///   - carrying a yard tack line (plain RMB on a winch belays it),
+        ///   - Alt held while pointing at a lateen reef/sheet winch or a winch with a belayed tack line,
+        ///   - Alt held while looking at a yard tack or running shrouds.
+        /// Returning null makes Tails.Tick skip coiling, so RMB reaches GoPointerButton.OnAltActivate as usual.
+        /// </summary>
+        private static bool HandOverHand_TailsPick_Prefix(ref object __result)
+        {
+            try
+            {
+                if (!BetterLateensOwnsRightClick()) return true;
+                __result = null;
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool BetterLateensOwnsRightClick()
+        {
+            GoPointer mouse = _tailsMouseField != null ? _tailsMouseField.GetValue(null) as GoPointer : null;
+            GPButtonRopeWinch winch = mouse != null ? PointedAtButtonRef(mouse) as GPButtonRopeWinch : null;
+
+            if (LateenTackVang.CarriedVang != null) return winch != null;
+            if (!Plugin.IsAltHeld()) return false;
+
+            if (winch != null)
+            {
+                return LateenTackVang.TryGetBelayedOnWinch(winch, out _)
+                    || WinchAltModePatches.TryGetLateenWinchInfo(winch, out _, out _);
+            }
+
+            return LateenTackVang.HoveredVang != null || LateenShroudShifter.HoveredShifter != null;
         }
 
         private static bool HandOverHand_OnActivatePrefix_Guard(GPButtonRopeWinch __instance, ref bool __result)

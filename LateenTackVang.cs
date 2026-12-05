@@ -216,7 +216,7 @@ namespace BetterLateens
             UpdateGlobalTackHover();
 
             // Handle grabbing / casting off when looking at this sail's Tack with Alt+RMB
-            if (_hoveredVang == this && Plugin.IsAltHeld() && Input.GetMouseButtonDown(1))
+            if (_hoveredVang == this && !WinchAltModePatches.IsPointingAtUIButton() && Plugin.IsAltHeld() && Input.GetMouseButtonDown(1))
             {
                 if (_state == VangState.Idle)
                 {
@@ -332,7 +332,7 @@ namespace BetterLateens
             _hoveredVang = null;
 
             Transform cam = Camera.main != null ? Camera.main.transform : null;
-            if (cam == null || GameState.currentShipyard != null) return;
+            if (cam == null || GameState.currentShipyard != null || WinchAltModePatches.IsPointingAtUIButton()) return;
 
             float bestScore = float.MaxValue;
             for (int i = 0; i < AllVangs.Count; i++)
